@@ -38,7 +38,7 @@ The optional pack accepts:
   ignoring tokens shorter than three characters, all-digit tokens, and common
   words (`the`, `and`, `for`, `from`, `that`, `this`, `with`). The pool contains
   at most 48 indexed notes per session, project, and global scope: the newest
-  24 plus up to 24 older notes matching query words in their keys or tags.
+  24 plus up to 24 older notes matching query words in their keys and tags.
   An older note matching only in its body cannot enter that pool. More matching
   tokens rank first; ties preserve recall order. See [v2 Selection limits](#selection-limits).
 - `access`: `read_write` only (the default); `read_only` is not supported.
@@ -1488,7 +1488,7 @@ local values for those settings are ignored.
   are not considered.
 - With a task, v2 reads at most 48 indexed native notes per scope: the newest
   24 and up to 24 older notes ranked by rare matching words (at least three
-  characters and not all digits) in their indexed keys or tags. Tags also
+  characters and not all digits) in their indexed keys and tags. Tags also
   contribute to the final hook ranking. A launch checks up to four scopes:
   192 indexed candidates plus up to 16 related-note reads (at most two for
   each of the top eight hooks).
