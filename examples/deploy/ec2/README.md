@@ -842,3 +842,5 @@ They cover:
 - the CDK stack's template checks on the committed snapshot: IAM, KMS and S3
   policies, no ingress, IMDSv2, encryption and retention;
 - a leak grep (no local paths, account numbers or `us.` model ids).
+
+<!-- CI experiment: replay of the paths of #2165 -->

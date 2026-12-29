@@ -1160,3 +1160,5 @@ it at the step named.
 - [ ] The reboot drill passed (step 10).
 
 Then give the user the final report (step 14).
+
+<!-- CI experiment: replay of the paths of #2165 -->
