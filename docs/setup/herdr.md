@@ -807,3 +807,5 @@ prompts go to the configured provider.
 Give the pinned version and digest check, the backend and exact session name,
 the health result, the smoke session and inbox log result, any remaining app
 check, and the settings absence marker path for undo.
+
+<!-- CI experiment: replay of the paths of #2164 -->
