@@ -472,8 +472,8 @@ See [the CI risk-label feature map](docs/feature-map/ci-risk-label.md) for a loc
 ### Comprehensive Workflow (`ci.yml`)
 
 Runs on pushes to `main` and `3.*` branches, on every PR whatever its base branch, and on merge queue groups:
-- **Unit tests**: Python 3.11, 3.12 matrix; coverage is measured on 3.12 only (3.11 runs the same selection with `--no-cov`; the Trivy regression runs on 3.12 only, as before); provider-authenticated E2E tests are excluded. A PR that changes only files no unit test runs as Python (Markdown, images, `web/`, `tui/`, `cao_mcp_apps/`, `changelog.d/`) runs them on 3.12 only
-- **Coverage ratchet**: combines the coverage of every 3.12 part, then checks the 80% floor and the ratchet; see [Unit tests in parts](#unit-tests-in-parts)
+- **Unit tests**: Python 3.11, 3.12 matrix; coverage is measured on 3.12 only (3.11 runs the same selection with `--no-cov`; the Trivy regression runs on 3.12 only, as before); provider-authenticated E2E tests are excluded. A PR that changes only files no unit test runs as Python (Markdown, images, `web/`, `tui/`, `cao_mcp_apps/`, `changelog.d/`) runs them on 3.12 only. A PR that changes only documentation runs a smaller selection without coverage; see [Documentation-only pull requests](#documentation-only-pull-requests)
+- **Coverage ratchet**: combines the coverage of every 3.12 part, then checks the 80% floor and the ratchet; see [Unit tests in parts](#unit-tests-in-parts). Skipped for a documentation-only pull request, and only for that
 - **E2E (mock_cli)**: keyless API handoff, assigned worker replies, bidirectional inbox delivery, and headless runner on real tmux (no MCP tool calls); then the real Claude Code CLI against a scripted fake model, including an MCP `send_message` round trip
 - **Code quality**: black, isort, ruff, mypy — all blocking; mypy via a per-file ratchet (see [SKILL.md](skills/cao-contributing/SKILL.md))
 - **Security scan**: Trivy filesystem scan — fails on a committed secret of any severity, or on a fixable CRITICAL, HIGH or UNKNOWN (not yet scored) vulnerability; fixable MEDIUM and LOW vulnerabilities are uploaded to the Security tab without failing (see [SECURITY.md](SECURITY.md#running-security-scans-locally))
@@ -508,6 +508,35 @@ Old times are harmless: every test still runs, but the parts take unequal time. 
 per part in the Coverage ratchet log drift apart, download the `unit-part-*` artifacts of a green
 CI run into one folder, run `uv run python scripts/unit_test_parts.py times <folder>` and commit
 the new times file.
+
+### Documentation-only pull requests
+
+A pull request is documentation-only when every path it changes is an ordinary file on the
+`DOCS_ONLY` list in `scripts/ci_changed_paths.py`: Markdown under `docs/` (except `docs/setup/`,
+which ships in the wheel and is read by `cao setup`), `changelog.d/`, the top-level pages named in
+`DOCS_ONLY_TOP_LEVEL`, and the `README.md` and `AGENT-SETUP.md` pages under `examples/`. Anything
+else in the diff, a symlink or mode change, an empty diff or a diff that cannot be read means it
+is not. Pushes to `main` and release branches and merge queue entries are never
+documentation-only, so the full suite still runs on every merged commit.
+
+For such a pull request the Unit Tests (3.12) job runs with `CAO_DOCS_ONLY=1` and without
+coverage, and the Coverage ratchet job is skipped. The job leaves out the test files listed in
+`test/docs_only_skip.txt` and runs every other one. Each line of that list is a test file that a
+traced run showed never opens, looks up or lists a documentation file, pinned by its git blob
+hash. A new test file, an edited one, or one that reads documentation is not on the list (or no
+longer matches its hash) and therefore runs: a stale list costs CI time and never skips a test
+that reads documentation. Changing `DOCS_ONLY` changes the digest in the list header, which
+empties the list until it is regenerated.
+
+Every other run of Unit Tests (3.12) sets `CAO_DOCS_READS=1`: an audit hook records which test
+file opens or lists documentation, and the run fails if a listed file does. The hook sees Python
+in the test process only (not child processes, `stat` calls or reads cached by an earlier test),
+which is why the list itself is built with `strace`.
+
+To regenerate the list, run the **Documentation reads census** workflow by hand
+(`gh workflow run docs-reads-census.yml`), download its `docs-only-skip-list` artifact and commit
+`test/docs_only_skip.txt`. Do this when the docs-only run has grown slow because many test files
+have been edited since the last census.
 
 ### Provider-Specific CI Jobs (path-selected)
 

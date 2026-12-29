@@ -471,7 +471,12 @@ def test_the_known_gates_are_owned_by_the_expected_jobs():
     ci = (WORKFLOWS_DIR / "ci.yml").read_text()
     secret_scan = (WORKFLOWS_DIR / "secret-scan.yml").read_text()
 
-    assert f"{ENV_VAR}: ${{{{ matrix.python-version == '3.12' && 'unit' || '' }}}}" in ci
+    # Off for a documentation-only pull request, whose run leaves test files out on purpose;
+    # the push to main that follows the merge enforces the gate again.
+    assert (
+        f"{ENV_VAR}: ${{{{ matrix.python-version == '3.12' "
+        "&& needs.changed-paths.outputs.docs_only != 'true' && 'unit' || '' }}" in ci
+    )
     assert f"{ENV_VAR}: gitleaks" in secret_scan
     assert f"{ENV_VAR}: agui-node" in ci
     assert f"{ENV_VAR}: remote-ec2-cdk" in ci

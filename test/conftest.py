@@ -177,9 +177,12 @@ if str(_MOCK_CLI_BIN_DIR) not in os.environ.get("PATH", "").split(os.pathsep):
 # ``test._must_run`` is the must_run assurance gate (see that module): it turns a
 # skipped or deselected assurance test into a session failure in the CI job that
 # owns the gate.
+# ``test._docs_only`` leaves the test files that never touch documentation out of
+# a docs-only pull request's run, and guards the list that proves it.
 pytest_plugins = (
     "test._must_run",
     "test._test_parts",
+    "test._docs_only",
     "test.fixtures.cao_server",
     "test.fixtures.jwt_factory",
     "test.fixtures.jwks_server",

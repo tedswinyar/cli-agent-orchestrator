@@ -49,6 +49,7 @@ jobs:
       cao_shelf: ${{ steps.paths.outputs.cao_shelf }}
       remote_ec2_cdk: ${{ steps.paths.outputs.remote_ec2_cdk }}
       unit_matrix: ${{ steps.paths.outputs.unit_matrix }}
+      docs_only: ${{ steps.paths.outputs.docs_only }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -139,6 +140,11 @@ jobs:
     # 3.12 alone; pushes to main and merge-queue entries always run both (#1726).
     # UNIT_TEST_PARTS in that script says how many runners share each version. A
     # failed part doesn't cancel the others, so a re-run repeats only that part.
+    # A pull request that changes only documentation (`docs_only` in the same
+    # script; never a push or a merge-queue entry) still runs this job under the
+    # same name. It leaves out the test files that test/docs_only_skip.txt proves
+    # never touch documentation (test/_docs_only.py), measures no coverage, and
+    # Coverage ratchet is skipped.
     # A list, not the string "changed-paths": the string marks a job that
     # filtered-gate may count as skipped, and this one never is.
     needs: [changed-paths]
@@ -185,15 +191,29 @@ jobs:
         # CAO_TEST_PART=k/n keeps part k of n (test/_test_parts.py). A part covers
         # less than the suite, so nothing here checks a coverage limit: the
         # coverage-ratchet job does, after it has combined every part.
+        #
+        # `docs_only` is "true" only for a pull request whose every changed path is
+        # documentation; every comparison below is with that literal, so an empty or
+        # missing value runs the suite. CAO_DOCS_ONLY then leaves out the test files
+        # proven not to touch documentation (test/_docs_only.py). Such a run is not
+        # the suite, so it claims no must_run gate and measures no coverage.
+        #
+        # CAO_DOCS_READS (the full 3.12 run only) is the guard on that proof: the
+        # run fails when a test file a docs-only run leaves out reads documentation.
         env:
           CAO_TEST_PART: ${{ matrix.part }}
           CAO_TEST_PART_REPORT: unit-part/report-${{ strategy.job-index }}.json
-          CAO_MUST_RUN: ${{ matrix.python-version == '3.12' && 'unit' || '' }}
-          PYTEST_ADDOPTS: ${{ matrix.python-version == '3.11' && '--no-cov' || '' }}
+          CAO_MUST_RUN: ${{ matrix.python-version == '3.12' && needs.changed-paths.outputs.docs_only != 'true' && 'unit' || '' }}
+          CAO_DOCS_ONLY: ${{ needs.changed-paths.outputs.docs_only == 'true' && '1' || '' }}
+          CAO_DOCS_READS: ${{ matrix.python-version == '3.12' && needs.changed-paths.outputs.docs_only != 'true' && '1' || '' }}
+          PYTEST_ADDOPTS: ${{ (matrix.python-version == '3.11' || needs.changed-paths.outputs.docs_only == 'true') && '--no-cov' || '' }}
           PYTHON_VERSION: ${{ matrix.python-version }}
         run: |
           if [ "$PYTHON_VERSION" = "3.12" ]; then
             trivy --version
+          fi
+          if [ -n "$CAO_DOCS_ONLY" ]; then
+            echo "Docs-only pull request: Unit Tests leaves out the test files proven not to touch documentation, and measures no coverage." >> "$GITHUB_STEP_SUMMARY"
           fi
           # CI intentionally includes integration-marked tests except for the Kiro
           # provider test, which requires an authenticated external CLI.
@@ -225,13 +245,13 @@ jobs:
         # reports on the controller.
 
       - name: Pack the part's coverage
-        if: matrix.python-version == '3.12'
+        if: matrix.python-version == '3.12' && needs.changed-paths.outputs.docs_only != 'true'
         env:
           JOB_INDEX: ${{ strategy.job-index }}
         run: uv run python scripts/unit_test_parts.py pack "unit-part/report-$JOB_INDEX.json"
 
       - name: Upload the part's coverage and report
-        if: matrix.python-version == '3.12'
+        if: matrix.python-version == '3.12' && needs.changed-paths.outputs.docs_only != 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: unit-part-${{ strategy.job-index }}
@@ -645,7 +665,12 @@ jobs:
 
   coverage-ratchet:
     name: Coverage ratchet
-    needs: [test, cao-mcp-apps]
+    needs: [changed-paths, test, cao-mcp-apps]
+    # Skipped for a docs-only pull request: its Unit Tests job ran the docs-only
+    # selection without coverage, so there is nothing to combine, and no measured
+    # file changed. The comparison is with the literal 'true': an empty or missing
+    # output runs the job. ci-gate accepts this one skip and no other.
+    if: ${{ needs.changed-paths.outputs.docs_only != 'true' }}
     runs-on: ubuntu-latest
     # A few minutes of work; bounds a hung download or upload (GitHub's default is 360 min).
     timeout-minutes: 20
@@ -2139,14 +2164,22 @@ jobs:
           repository = os.environ["REPOSITORY"]
           failures = []
 
+          # changed-paths is itself in `needs`, so its output only counts when it succeeded.
+          changed_paths = needs.get("changed-paths", {})
+          docs_only = (
+              event_name == "pull_request"
+              and changed_paths.get("outputs", {}).get("docs_only") == "true"
+          )
+
           for job_id, outcome in needs.items():
               result = outcome["result"]
-              skipped_is_allowed = (
-                  result == "skipped"
-                  and job_id == "dependency-review"
+              skipped_is_allowed = result == "skipped" and (
+                  job_id == "dependency-review"
                   # Mirrors dependency-review's job-level `if:` condition.
                   and (event_name != "pull_request"
                        or repository != "awslabs/cli-agent-orchestrator")
+                  # Mirrors coverage-ratchet's job-level `if:` condition.
+                  or job_id == "coverage-ratchet" and docs_only
               )
               if result != "success" and not skipped_is_allowed:
                   failures.append(f"{job_id}: {result}")

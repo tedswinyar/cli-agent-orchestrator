@@ -46,10 +46,18 @@ def _gate_exit_code(
     event_name: str,
     repository: str,
     workflow: Path = CI_WORKFLOW,
+    docs_only: str | None = None,
 ) -> int:
-    """Run the gate program against the supplied GitHub Actions inputs."""
+    """Run the gate program against the supplied GitHub Actions inputs.
+
+    ``docs_only`` is the `changed-paths` job's output of that name; None leaves it out.
+    """
+    outcomes: dict[str, dict] = {job_id: {"result": result} for job_id, result in needs.items()}
+    if docs_only is not None:
+        outcomes.setdefault("changed-paths", {"result": "success"})
+        outcomes["changed-paths"]["outputs"] = {"docs_only": docs_only}
     environment = {
-        "NEEDS_JSON": json.dumps({job_id: {"result": result} for job_id, result in needs.items()}),
+        "NEEDS_JSON": json.dumps(outcomes),
         "EVENT_NAME": event_name,
         "REPOSITORY": repository,
     }
@@ -88,6 +96,7 @@ def _expected_exit_code(
     needs: dict[str, str],
     event_name: str,
     repository: str,
+    docs_only: str | None = None,
 ) -> int:
     """The documented gate rule, deliberately separate from ci.yml's program."""
     for job_id, result in needs.items():
@@ -96,7 +105,18 @@ def _expected_exit_code(
             and result == "skipped"
             and (event_name != "pull_request" or repository != UPSTREAM_REPOSITORY)
         )
-        if result != "success" and not dependency_review_skip_is_allowed:
+        # Coverage ratchet is skipped for a docs-only pull request, and only then: the
+        # detector must have said exactly "true". (A detector that did not succeed fails
+        # the gate by itself, like any other job.)
+        coverage_ratchet_skip_is_allowed = (
+            job_id == "coverage-ratchet"
+            and result == "skipped"
+            and event_name == "pull_request"
+            and docs_only == "true"
+        )
+        if result != "success" and not (
+            dependency_review_skip_is_allowed or coverage_ratchet_skip_is_allowed
+        ):
             return 1
     return 0
 
@@ -123,6 +143,60 @@ GATE_CASE_DATA = [
             ("pull_request", "fork-owner/cli-agent-orchestrator"),
         )
     ],
+]
+
+_DOCS_RUN = {"test": "success", "coverage-ratchet": "skipped"}
+# (needs, event, repository, the changed-paths job's `docs_only` output or None for absent)
+DOCS_ONLY_GATE_CASE_DATA = [
+    # The one new allowed skip: a docs-only pull request, upstream or on a fork.
+    (_DOCS_RUN, "pull_request", UPSTREAM_REPOSITORY, "true"),
+    ({**_DOCS_RUN, "dependency-review": "skipped"}, "pull_request", "fork/cao", "true"),
+    # Not said, or not said exactly: the skip fails the gate.
+    *[
+        (_DOCS_RUN, "pull_request", UPSTREAM_REPOSITORY, value)
+        for value in (None, "", "false", "True", "TRUE", "1", "yes", " true")
+    ],
+    # Only a pull request can be docs-only.
+    (_DOCS_RUN, "push", UPSTREAM_REPOSITORY, "true"),
+    (_DOCS_RUN, "merge_group", UPSTREAM_REPOSITORY, "true"),
+    # The detector did not succeed: its output proves nothing.
+    *[
+        ({**_DOCS_RUN, "changed-paths": result}, "pull_request", UPSTREAM_REPOSITORY, "true")
+        for result in ("failure", "cancelled", "skipped")
+    ],
+    # Docs-only allows that one skip and nothing else.
+    *[
+        (
+            {"test": "success", "coverage-ratchet": result},
+            "pull_request",
+            UPSTREAM_REPOSITORY,
+            "true",
+        )
+        for result in ("failure", "cancelled", "timed_out", "success")
+    ],
+    *[
+        ({**_DOCS_RUN, job_id: "skipped"}, "pull_request", UPSTREAM_REPOSITORY, "true")
+        for job_id in ("test", "lint", "codeql", "filtered-gate", "e2e-mock", "security")
+    ],
+    (
+        {"test": "failure", "coverage-ratchet": "skipped"},
+        "pull_request",
+        UPSTREAM_REPOSITORY,
+        "true",
+    ),
+    # A full run is judged as before, whatever the output says.
+    (
+        {"test": "success", "coverage-ratchet": "success"},
+        "pull_request",
+        UPSTREAM_REPOSITORY,
+        "false",
+    ),
+    (
+        {"test": "success", "coverage-ratchet": "failure"},
+        "pull_request",
+        UPSTREAM_REPOSITORY,
+        "false",
+    ),
 ]
 
 
@@ -284,8 +358,9 @@ def test_every_filtered_condition_and_gate_mapping_refer_to_the_same_filter():
     assert set(jobs["filtered-gate"]["needs"]) == set(mapping) | {"changed-paths"}
     # `python` reaches ci.yml as `unit_matrix`, the Unit Tests legs it selects.
     assert set(jobs["changed-paths"]["outputs"]) == (
-        set(FILTERS) | set(EXCLUDE_FILTERS) - {"python"} | {"unit_matrix"}
+        set(FILTERS) | set(EXCLUDE_FILTERS) - {"python"} | {"unit_matrix", "docs_only"}
     )
+    assert jobs["changed-paths"]["outputs"]["docs_only"] == "${{ steps.paths.outputs.docs_only }}"
     for job_id, filter_name in mapping.items():
         assert jobs[job_id]["if"] == (
             "${{ needs.changed-paths.outputs." + filter_name + " == 'true' }}"
@@ -427,6 +502,21 @@ def test_ci_gate_exit_code_matches_the_documented_rule(
     )
 
 
+@pytest.mark.parametrize(
+    ("needs", "event_name", "repository", "docs_only"), DOCS_ONLY_GATE_CASE_DATA
+)
+def test_ci_gate_allows_the_coverage_ratchet_skip_only_for_a_docs_only_pull_request(
+    needs: dict[str, str], event_name: str, repository: str, docs_only: str | None
+):
+    expected = _expected_exit_code(needs, event_name, repository, docs_only)
+    assert _gate_exit_code(needs, event_name, repository, docs_only=docs_only) == expected
+
+
+def test_the_docs_only_gate_cases_cover_both_verdicts():
+    verdicts = {_expected_exit_code(*case) for case in DOCS_ONLY_GATE_CASE_DATA}
+    assert verdicts == {0, 1}
+
+
 @pytest.mark.parametrize("job_id, filter_name", _filtered_jobs_mapping().items())
 def test_filtered_job_verdict(job_id: str, filter_name: str):
     for result, path_value, expected in (
@@ -469,6 +559,26 @@ def test_changed_paths_failure_never_allows_a_skip():
             'job_id == "dependency-review"',
             "True",
         ),
+        (
+            "docs-only allows the skip of coverage-ratchet alone",
+            'or job_id == "coverage-ratchet" and docs_only',
+            "or docs_only",
+        ),
+        (
+            "coverage-ratchet may skip only when docs-only",
+            'or job_id == "coverage-ratchet" and docs_only',
+            'or job_id == "coverage-ratchet"',
+        ),
+        (
+            "only a pull request is docs-only",
+            'event_name == "pull_request"\n              and changed_paths.get("outputs", {})',
+            'changed_paths.get("outputs", {})',
+        ),
+        (
+            "docs-only is the literal true",
+            '.get("docs_only") == "true"',
+            '.get("docs_only")',
+        ),
         ("always gate condition is retained", "if: ${{ always() }}", ""),
         (
             "always gate condition is not replaced",
@@ -490,10 +600,13 @@ def test_ci_gate_mutants_fail_the_gate_contract(tmp_path: Path, name: str, befor
         return
 
     mismatches = [
-        (needs, event_name, repository)
-        for needs, event_name, repository in GATE_CASE_DATA
-        if _gate_exit_code(needs, event_name, repository, mutant)
-        != _expected_exit_code(needs, event_name, repository)
+        (needs, event_name, repository, docs_only)
+        for needs, event_name, repository, docs_only in [
+            *((*case, None) for case in GATE_CASE_DATA),
+            *DOCS_ONLY_GATE_CASE_DATA,
+        ]
+        if _gate_exit_code(needs, event_name, repository, mutant, docs_only)
+        != _expected_exit_code(needs, event_name, repository, docs_only)
     ]
     assert mismatches, f"{name} unexpectedly passed the independent rule grid"
 
@@ -521,8 +634,54 @@ def test_unit_tests_always_run_and_drop_only_the_3_11_leg_for_non_python_changes
         "matrix.python-version == '3.12'"
     )
     assert steps["Upload the part's coverage and report"]["if"] == (
-        "matrix.python-version == '3.12'"
+        "matrix.python-version == '3.12' && needs.changed-paths.outputs.docs_only != 'true'"
     )
+
+
+_DOCS_ONLY_OUTPUT = "needs.changed-paths.outputs.docs_only"
+
+
+def test_a_docs_only_pull_request_runs_the_same_job_on_a_smaller_selection():
+    """Same job, same name, same command: only the environment differs, and every
+    condition compares with the literal 'true', so a missing output runs the suite."""
+    jobs = _ci_jobs()
+    run = next(
+        step for step in jobs["test"]["steps"] if step.get("name") == "Run unit tests with coverage"
+    )
+    env = run["env"]
+    assert env["CAO_DOCS_ONLY"] == "${{ " + _DOCS_ONLY_OUTPUT + " == 'true' && '1' || '' }}"
+    # A reduced run is not the suite: it claims no must_run gate ...
+    assert env["CAO_MUST_RUN"] == (
+        "${{ matrix.python-version == '3.12' && "
+        + _DOCS_ONLY_OUTPUT
+        + " != 'true' && 'unit' || '' }}"
+    )
+    # ... and the guard on the skip list runs with the full suite on 3.12.
+    assert env["CAO_DOCS_READS"] == (
+        "${{ matrix.python-version == '3.12' && " + _DOCS_ONLY_OUTPUT + " != 'true' && '1' || '' }}"
+    )
+    # The pytest command itself does not branch on docs-only.
+    command = run["run"][run["run"].index("uv run pytest ") :]
+    assert "DOCS" not in command and "docs_only" not in command
+    assert "--no-cov" not in command
+    # Every use of the output in ci.yml is a comparison with the literal 'true'.
+    text = CI_WORKFLOW.read_text()
+    uses = re.findall(re.escape(_DOCS_ONLY_OUTPUT) + r"(.{0,10})", text)
+    assert len(uses) >= 6
+    assert all(use.startswith((" == 'true'", " != 'true'")) for use in uses), uses
+
+
+def test_coverage_ratchet_is_skipped_only_for_a_docs_only_pull_request():
+    jobs = _ci_jobs()
+    ratchet = jobs["coverage-ratchet"]
+    assert ratchet["if"] == "${{ " + _DOCS_ONLY_OUTPUT + " != 'true' }}"
+    # It reads that output, so it must need the job that writes it.
+    assert "changed-paths" in ratchet["needs"]
+    # No status function in the condition: a failed or skipped Unit Tests still skips it,
+    # and ci-gate then fails on Unit Tests.
+    assert "always()" not in ratchet["if"] and "failure()" not in ratchet["if"]
+    assert "coverage-ratchet" in jobs["ci-gate"]["needs"]
+    assert "changed-paths" in jobs["ci-gate"]["needs"]
 
 
 def test_changed_paths_is_bounded_because_unit_tests_and_filtered_jobs_wait_on_it():
@@ -544,14 +703,18 @@ def test_only_the_3_12_unit_leg_measures_coverage():
     """#1726: 3.11 runs the same selection with --no-cov; 3.12 keeps the gate and the uploads."""
     steps = _ci_jobs()["test"]["steps"]
     run = next(step for step in steps if step.get("name") == "Run unit tests with coverage")
+    # ... and a docs-only pull request's 3.12 run, which is not the suite, measures none.
     assert run["env"]["PYTEST_ADDOPTS"] == (
-        "${{ matrix.python-version == '3.11' && '--no-cov' || '' }}"
+        "${{ (matrix.python-version == '3.11' || "
+        "needs.changed-paths.outputs.docs_only == 'true') && '--no-cov' || '' }}"
     )
     assert "--no-cov" not in run["run"], "3.12 must keep measuring coverage"
     # A part covers less than the suite, so no limit may be checked on one.
     assert "--cov-fail-under" not in run["run"]
     upload = next(step for step in steps if "upload-artifact@" in step.get("uses", ""))
-    assert upload.get("if") == "matrix.python-version == '3.12'"
+    assert upload.get("if") == (
+        "matrix.python-version == '3.12' && needs.changed-paths.outputs.docs_only != 'true'"
+    )
 
 
 def test_the_limits_are_checked_only_after_every_part_is_combined():
@@ -564,7 +727,9 @@ def test_the_limits_are_checked_only_after_every_part_is_combined():
     assert run["env"]["CAO_TEST_PART_REPORT"] == ("unit-part/report-${{ strategy.job-index }}.json")
     # Packing binds the coverage file to its report; the check refuses any other file.
     pack = next(s for s in jobs["test"]["steps"] if s.get("name") == "Pack the part's coverage")
-    assert pack["if"] == "matrix.python-version == '3.12'"
+    assert pack["if"] == (
+        "matrix.python-version == '3.12' && needs.changed-paths.outputs.docs_only != 'true'"
+    )
     assert pack["env"] == {"JOB_INDEX": "${{ strategy.job-index }}"}
     assert pack["run"] == (
         'uv run python scripts/unit_test_parts.py pack "unit-part/report-$JOB_INDEX.json"'
@@ -577,10 +742,12 @@ def test_the_limits_are_checked_only_after_every_part_is_combined():
     assert upload["with"]["if-no-files-found"] == "error"
 
     ratchet = jobs["coverage-ratchet"]
-    assert ratchet["needs"] == ["test", "cao-mcp-apps"]
+    assert ratchet["needs"] == ["changed-paths", "test", "cao-mcp-apps"]
     assert 10 <= ratchet["timeout-minutes"] <= 30, "a hang must not hold the gate for 360 min"
-    # No `if`: it is skipped when a part fails, and ci-gate counts both as failed.
-    assert "if" not in ratchet and "continue-on-error" not in ratchet
+    # Its only condition is the docs-only one (tested above): it is still skipped when a
+    # part fails, and ci-gate counts both as failed.
+    assert ratchet["if"] == "${{ needs.changed-paths.outputs.docs_only != 'true' }}"
+    assert "continue-on-error" not in ratchet
     assert not any("if" in s or "continue-on-error" in s for s in ratchet["steps"])
     download = next(
         s for s in ratchet["steps"] if s.get("with", {}).get("pattern") == "unit-part-*"

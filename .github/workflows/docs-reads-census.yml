@@ -1,0 +1,112 @@
+name: Docs reads census
+
+# Rebuilds test/docs_only_skip.txt: the unit test files that a docs-only pull request
+# leaves out (test/_docs_only.py). Each test file runs alone under strace; a file goes on
+# the list only if it passed and no process it started touched a documentation path.
+# Dispatch it on a branch, then commit the list from the `docs-only-skip-list` artifact.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  UV_LOCKED: "1"
+
+concurrency:
+  group: docs-reads-census-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  trace:
+    name: Trace part ${{ matrix.part }} of 8
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Install dependencies
+        run: uv sync --locked --all-extras --dev
+
+      # The Unit Tests job has Trivy on 3.12; without it some test files skip instead of run.
+      - name: Install Trivy
+        uses: ./.github/actions/install-trivy
+
+      - name: Install strace
+        timeout-minutes: 5
+        run: |
+          command -v strace || {
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 update
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 install -y --no-install-recommends strace
+          }
+
+      - name: Trace each test file of this part
+        env:
+          PART: ${{ matrix.part }}
+        run: uv run python scripts/docs_reads_census.py trace "$PART" 8 census --jobs 4
+
+      - name: Upload the part
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: docs-reads-census-${{ matrix.part }}
+          path: census/census-*.json
+          if-no-files-found: error
+          retention-days: 7
+
+  combine:
+    name: Write the skip list
+    needs: trace
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Download every part
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: docs-reads-census-*
+          path: census
+          merge-multiple: true
+
+      - name: Combine the parts
+        env:
+          UV_PYTHON: "3.12"
+        run: |
+          uv sync --locked --only-dev
+          uv run --no-sync python scripts/docs_reads_census.py combine census
+          git diff --stat -- test/docs_only_skip.txt
+
+      - name: Upload the skip list
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: docs-only-skip-list
+          path: |
+            test/docs_only_skip.txt
+            census/census-summary.json
+          if-no-files-found: error
+          retention-days: 30
