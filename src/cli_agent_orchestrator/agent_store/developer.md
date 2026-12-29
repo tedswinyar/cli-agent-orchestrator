@@ -72,3 +72,5 @@ Remember: Your success is measured by how effectively you translate requirements
 3. **ALWAYS keep memories to 1–2 sentences.** Store decisions and conclusions, not conversation.
 
 > `memory_store` and `memory_recall` are CAO's cross-provider memory tools, distinct from any provider-native memory system.
+
+<!-- CI experiment: packaged profile -->
