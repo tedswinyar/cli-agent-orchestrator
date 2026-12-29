@@ -4,6 +4,7 @@ import json
 import re
 import subprocess
 from pathlib import Path
+from typing import Callable
 
 import pytest
 import yaml
@@ -12,11 +13,18 @@ from hypothesis import strategies as st
 
 from scripts import ci_changed_paths
 from scripts.ci_changed_paths import (
+    DOCS_ONLY,
+    DOCS_ONLY_EXCEPTIONS,
+    DOCS_ONLY_TOP_LEVEL,
     EXCLUDE_EXCEPTIONS,
     EXCLUDE_FILTERS,
     FILTERS,
     changed_revisions,
+    docs_only,
+    holds_documentation,
+    is_documentation,
     matching_filters,
+    may_be_documentation,
 )
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
@@ -272,6 +280,8 @@ def test_non_pr_events_select_all_without_diff(
     assert output.read_text().splitlines() == [
         *(f"{name}=true" for name in (*FILTERS, *EXCLUDE_FILTERS)),
         f"unit_matrix={json.dumps(ci_changed_paths.unit_matrix(True))}",
+        # Never docs-only: main, release branches and the merge queue run the full suite.
+        "docs_only=false",
     ]
 
 
@@ -777,3 +787,453 @@ def test_exclude_exceptions_only_name_exclude_filters():
 def test_exclude_patterns_do_not_use_double_star_slash():
     for patterns in [*EXCLUDE_FILTERS.values(), *EXCLUDE_EXCEPTIONS.values()]:
         assert all("**/" not in pattern for pattern in patterns)
+
+
+# ---------------------------------------------------------------------------
+# Docs-only pull requests
+# ---------------------------------------------------------------------------
+
+PLAIN = "100644"
+
+
+def _plain(*paths: str) -> list[tuple[str, str, str]]:
+    return [(PLAIN, PLAIN, path) for path in paths]
+
+
+@pytest.mark.parametrize(
+    "paths",
+    [
+        ["README.md"],
+        ["README.zh-CN.md", "CONTRIBUTING.md", "DEVELOPMENT.md", "SECURITY.md"],
+        ["docs/remote.md"],
+        ["docs/feature-map/providers.md", "docs/issues/376-qwen-cli-provider/design.md"],
+        ["changelog.d/2165.Fixed.md"],
+        ["changelog.d/README.md"],
+        ["examples/README.md", "examples/deploy/ec2/README.md"],
+        ["examples/deploy/ec2/AGENT-SETUP.md"],
+        # the files of #2165
+        [
+            "changelog.d/2165.Fixed.md",
+            "docs/remote.md",
+            "examples/deploy/ec2/AGENT-SETUP.md",
+            "examples/deploy/ec2/README.md",
+        ],
+    ],
+)
+def test_documentation_changes_are_docs_only(paths: list[str]):
+    assert docs_only(_plain(*paths))
+    # Such a change never selects the 3.11 leg, so a docs-only run is one leg.
+    assert matching_filters(paths)["python"] is False
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        # code and configuration
+        "src/cli_agent_orchestrator/constants.py",
+        "docs/examples/loop_example.py",
+        "pyproject.toml",
+        ".github/workflows/ci.yml",
+        "scripts/ci_changed_paths.py",
+        "test/docs_only_skip.txt",
+        # Markdown that is shipped, loaded or run
+        "src/cli_agent_orchestrator/agent_store/developer.md",
+        "src/cli_agent_orchestrator/skills/cao-contributing/SKILL.md",
+        "skills/cao-contributing/SKILL.md",
+        "skills/cao-contributing/references/pr-gating-workflows.md",
+        "agent-plugin/cao-contributor/skills/cao-contributing/SKILL.md",
+        "docs/setup/herdr.md",
+        "docs/setup/README.md",
+        "docs/workflows.md",
+        "REVIEW.md",
+        ".github/pr-review/pr_reviewer.md",
+        ".github/pull_request_template.md",
+        "test/README.md",
+        "test/providers/fixtures/sample.md",
+        "examples/basics/assign/data_analyst.md",
+        "examples/basics/skills/python-review-checklist/SKILL.md",
+        "examples/basics/skills/fixture/sample_note.md",
+        "examples/basics/skills/fixture/README.md",
+        "examples/showcases/super-agent/templates/fixer.md",
+        "examples/showcases/super-agent/tests/fixtures/review-p3.md",
+        "examples/deploy/fleet/conductor/CONDUCTOR.md",
+        "docusaurus/docs/intro.md",
+        "web/README.md",
+        "apps/cao-shelf/README.md",
+        # not Markdown, or not a listed name
+        "docs/assets/flow.png",
+        "docs/assets/flow.mmd",
+        "docs/guide.MD",
+        "docs/guide.md.py",
+        "docs/guide.mdx",
+        "changelog.d/2165.Fixed.txt",
+        "NEW-TOP-LEVEL.md",
+        "readme.md",
+        "nested/README.md",
+        "examples/deploy/ec2/readme.md",
+        "examples/deploy/ec2/README.md.sh",
+        "xdocs/page.md",
+        "",
+    ],
+)
+def test_anything_else_is_not_documentation(path: str):
+    assert not is_documentation(path)
+    assert not docs_only(_plain(path))
+    # Mixed with documentation it still is not docs-only.
+    assert not docs_only(_plain("README.md", path, "changelog.d/1.Fixed.md"))
+
+
+def test_an_empty_change_is_not_docs_only():
+    assert not docs_only([])
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("000000", "120000"),  # a new symlink
+        ("100644", "120000"),  # a page replaced by a symlink
+        ("120000", "100644"),
+        ("100644", "100755"),  # made executable
+        ("100755", "100644"),
+        ("000000", "160000"),  # a submodule
+        ("", ""),
+    ],
+)
+def test_only_a_plain_file_is_documentation(old: str, new: str):
+    assert not docs_only([(old, new, "docs/page.md")])
+    assert not docs_only([*_plain("README.md"), (old, new, "docs/page.md")])
+
+
+def test_added_and_deleted_pages_are_docs_only():
+    assert docs_only([("000000", PLAIN, "docs/new.md"), (PLAIN, "000000", "docs/old.md")])
+
+
+def test_the_exceptions_only_narrow_the_list():
+    """`may_be_documentation` is what the census watches; every exception is inside it."""
+    for pattern in DOCS_ONLY_EXCEPTIONS:
+        sample = pattern.replace("*", "page.md")
+        assert may_be_documentation(sample) and not is_documentation(sample)
+    for path in (
+        "README.md",
+        "docs/a/b.md",
+        "changelog.d/1.Fixed.md",
+        "examples/basics/b/README.md",
+    ):
+        assert may_be_documentation(path) and is_documentation(path)
+    assert not may_be_documentation("REVIEW.md")
+
+
+def test_docs_only_patterns_do_not_use_double_star_slash():
+    assert all("**/" not in pattern for pattern in (*DOCS_ONLY, *DOCS_ONLY_EXCEPTIONS))
+    # A top-level page is matched by name, never by a pattern that also matches below.
+    assert all("/" in pattern for pattern in DOCS_ONLY)
+    assert all("/" not in name and "*" not in name for name in DOCS_ONLY_TOP_LEVEL)
+
+
+@pytest.mark.parametrize(
+    ("directory", "expected"),
+    [
+        ("docs", True),
+        ("docs/setup", True),
+        ("docs/issues/1153-agent-plugin-lifecycle", True),
+        ("changelog.d", True),
+        ("examples", True),
+        ("examples/deploy/ec2", True),
+        ("", False),
+        ("src", False),
+        ("test", False),
+        ("docusaurus/docs", False),
+        ("docs-site", False),
+        ("examples2", False),
+    ],
+)
+def test_the_folders_a_docs_only_pull_request_can_change(directory: str, expected: bool):
+    assert holds_documentation(directory) is expected
+
+
+def _tracked() -> list[str]:
+    return subprocess.check_output(["git", "ls-files"], cwd=_REPO, text=True).splitlines()
+
+
+def test_every_top_level_page_is_listed_or_left_out_on_purpose():
+    top_level = {path for path in _tracked() if "/" not in path and path.endswith(".md")}
+    assert top_level - DOCS_ONLY_TOP_LEVEL == {"REVIEW.md"}, (
+        "decide whether a new top-level page is documentation (DOCS_ONLY_TOP_LEVEL) or input "
+        "to something that runs, and list it there or here"
+    )
+    assert DOCS_ONLY_TOP_LEVEL <= top_level
+
+
+def test_no_documentation_path_is_an_agent_profile_a_skill_or_a_fixture():
+    """An agent profile and a skill start with a front matter `name:`. Neither they nor
+    anything in a fixture, template or prompt folder may count as documentation."""
+    offenders = {}
+    loaded = {"fixture", "fixtures", "templates", "prompts", "agent_store", "skills", "rules"}
+    for path in _tracked():
+        if not is_documentation(path):
+            continue
+        folders = set(Path(path).parts[:-1])
+        if folders & loaded and Path(path).name != "README.md":
+            offenders[path] = "in a folder of loaded files"
+        front_matter = re.match(r"\A---\n(.*?)\n---\n", (_REPO / path).read_text(), re.DOTALL)
+        if front_matter and re.search(r"^name:", front_matter.group(1), re.MULTILINE):
+            offenders[path] = "has a profile or skill front matter"
+    assert not offenders
+
+
+def test_no_documentation_path_is_shipped_in_the_wheel():
+    """`cao` reads what the wheel carries, so a change to it is a product change."""
+    import tomllib
+
+    wheel = tomllib.loads((_REPO / "pyproject.toml").read_text())["tool"]["hatch"]["build"][
+        "targets"
+    ]["wheel"]
+    shipped = [*wheel["packages"], *wheel.get("force-include", {})]
+    assert "docs/setup" in shipped, "the setup guides moved: update DOCS_ONLY_EXCEPTIONS"
+    offenders = [
+        path
+        for path in _tracked()
+        if is_documentation(path)
+        and any(path == root or path.startswith(root.rstrip("/") + "/") for root in shipped)
+    ]
+    assert not offenders
+
+
+def test_markdown_whose_python_the_suite_parses_is_never_docs_only():
+    parsed = _markdown_whose_python_is_parsed()
+    assert "docs/workflows.md" in parsed
+    assert not [path for path in parsed if is_documentation(path)]
+
+
+def test_every_documentation_path_keeps_the_3_11_leg_off():
+    """`docs_only` is computed only when `python` is false; this keeps the two lists agreeing,
+    so a page cannot be documentation and still never get the docs-only run."""
+    disagree = [
+        path for path in _tracked() if is_documentation(path) and matching_filters([path])["python"]
+    ]
+    assert not disagree
+
+
+def _pull_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: Callable[[Path], None]
+) -> str:
+    """Run main() for a pull request whose merge commit applies ``change`` to a small repo."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "--quiet", "-b", "main")
+    _commit_file(repo, "README.md", "start\n")
+    _commit_file(repo, "docs/guide.md", "guide\n")
+    _commit_file(repo, "docs/setup/herdr.md", "setup\n")
+    base = _commit_file(repo, "src/cli_agent_orchestrator/providers/codex.py", "x = 1\n")
+    change(repo)
+    _git(repo, "add", "--all")
+    _git(repo, "commit", "--quiet", "--allow-empty", "-m", "change")
+    head = _git(repo, "rev-parse", "HEAD")
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps({"pull_request": {"base": {"sha": base}}}))
+    output = tmp_path / "output"
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    monkeypatch.setenv("GITHUB_SHA", head)
+    ci_changed_paths.main()
+    return output.read_text()
+
+
+def _write(relpath: str, text: str = "changed\n") -> Callable[[Path], None]:
+    def change(repo: Path) -> None:
+        (repo / relpath).parent.mkdir(parents=True, exist_ok=True)
+        (repo / relpath).write_text(text)
+
+    return change
+
+
+def _each(*changes: Callable[[Path], None]) -> Callable[[Path], None]:
+    def change(repo: Path) -> None:
+        for one in changes:
+            one(repo)
+
+    return change
+
+
+def _remove(relpath: str) -> Callable[[Path], None]:
+    return lambda repo: (repo / relpath).unlink()
+
+
+def _rename(source: str, target: str) -> Callable[[Path], None]:
+    return lambda repo: (repo / source).rename(repo / target)
+
+
+def _symlink(relpath: str, target: str) -> Callable[[Path], None]:
+    def change(repo: Path) -> None:
+        (repo / relpath).unlink(missing_ok=True)
+        (repo / relpath).symlink_to(target)
+
+    return change
+
+
+def _executable(relpath: str) -> Callable[[Path], None]:
+    return lambda repo: (repo / relpath).chmod(0o755)
+
+
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        (_write("docs/guide.md"), "true"),
+        (_each(_write("docs/guide.md"), _write("changelog.d/2164.Fixed.md", "- x\n")), "true"),
+        (_each(_write("README.md"), _write("examples/deploy/ec2/README.md")), "true"),
+        (_remove("docs/guide.md"), "true"),
+        (_rename("docs/guide.md", "docs/renamed.md"), "true"),
+        # Not documentation, alone or mixed in.
+        (_write("docs/setup/herdr.md"), "false"),
+        (_each(_write("docs/setup/herdr.md"), _write("changelog.d/2164.Fixed.md")), "false"),
+        (
+            _each(_write("docs/guide.md"), _write("src/cli_agent_orchestrator/constants.py")),
+            "false",
+        ),
+        (_write("src/cli_agent_orchestrator/agent_store/developer.md"), "false"),
+        (_each(_write("docs/guide.md"), _write("skills/cao-contributing/SKILL.md")), "false"),
+        # A rename is a delete and an add: code that becomes a page is a code change.
+        (_rename("src/cli_agent_orchestrator/providers/codex.py", "docs/codex.md"), "false"),
+        (_rename("docs/guide.md", "src/guide.md"), "false"),
+        (
+            _each(
+                _write("docs/guide.md"), _remove("src/cli_agent_orchestrator/providers/codex.py")
+            ),
+            "false",
+        ),
+        # A page that is not a plain file.
+        (_symlink("docs/link.md", "../src/cli_agent_orchestrator/providers/codex.py"), "false"),
+        (_symlink("docs/guide.md", "../README.md"), "false"),
+        (_executable("docs/guide.md"), "false"),
+        # No change at all.
+        (lambda repo: None, "false"),
+    ],
+    ids=[
+        "one-page",
+        "page-and-changelog-fragment",
+        "top-level-and-example-readme",
+        "deleted-page",
+        "renamed-page",
+        "setup-guide",
+        "setup-guide-and-fragment",
+        "page-and-python",
+        "markdown-under-src",
+        "page-and-skill",
+        "code-renamed-to-markdown",
+        "page-renamed-out-of-docs",
+        "page-and-deleted-code",
+        "new-symlink",
+        "page-replaced-by-symlink",
+        "page-made-executable",
+        "empty-diff",
+    ],
+)
+def test_a_pull_request_is_docs_only_only_when_every_change_is_documentation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: Callable[[Path], None], expected: str
+):
+    output = _pull_request(tmp_path, monkeypatch, change)
+    assert f"docs_only={expected}\n" in output
+    if expected == "true":
+        assert "python=false\n" in output
+        assert f"unit_matrix={json.dumps(ci_changed_paths.unit_matrix(False))}\n" in output
+
+
+def _docs_pull_request(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps({"pull_request": {"base": {"sha": "base"}}}))
+    output = tmp_path / "output"
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    monkeypatch.setenv("GITHUB_SHA", "head")
+    return output
+
+
+RAW = b":100644 100644 1111111 2222222 M\0docs/guide.md\0"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (RAW, "true"),
+        # The second listing fails, is empty, is cut short, or names other paths.
+        (subprocess.CalledProcessError(128, "git diff --raw"), "false"),
+        (FileNotFoundError("git"), "false"),
+        (b"", "false"),
+        (b":100644 100644 1111111 2222222 M\0", "false"),
+        (b":100644 100644 1111111 M\0docs/guide.md\0", "false"),
+        (b"docs/guide.md\0", "false"),
+        (b"\xff\xfe\0docs/guide.md\0", "false"),
+        (RAW + b":100644 100644 1111111 2222222 M\0src/x.py\0", "false"),
+        (b":100644 100644 1111111 2222222 M\0docs/other.md\0", "false"),
+    ],
+    ids=[
+        "agrees",
+        "diff-error",
+        "no-git",
+        "empty",
+        "no-path",
+        "short-record",
+        "not-raw",
+        "not-utf8",
+        "extra-path",
+        "another-path",
+    ],
+)
+def test_any_doubt_about_the_diff_runs_the_full_suite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raw: bytes | Exception, expected: str
+):
+    output = _docs_pull_request(tmp_path, monkeypatch)
+
+    def diff(command: list[str], **kwargs: object) -> bytes:
+        if "--raw" not in command:
+            return b"docs/guide.md\0"
+        if isinstance(raw, Exception):
+            raise raw
+        return raw
+
+    monkeypatch.setattr(ci_changed_paths.subprocess, "check_output", diff)
+    ci_changed_paths.main()
+    assert f"docs_only={expected}\n" in output.read_text()
+    # The filtered jobs are decided as before, whatever the second listing says.
+    assert "python=false\n" in output.read_text()
+
+
+def test_the_mode_listing_uses_the_same_range_and_no_rename_detection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    output = _docs_pull_request(tmp_path, monkeypatch)
+    commands = []
+
+    def diff(command: list[str], **kwargs: object) -> bytes:
+        commands.append(command)
+        return RAW if "--raw" in command else b"docs/guide.md\0"
+
+    monkeypatch.setattr(ci_changed_paths.subprocess, "check_output", diff)
+    ci_changed_paths.main()
+    assert commands == [
+        ["git", "diff", "--name-only", "--no-renames", "-z", "base", "head"],
+        ["git", "diff", "--raw", "--no-renames", "-z", "base", "head"],
+    ]
+    assert output.read_text().endswith("docs_only=true\n")
+
+
+def test_a_docs_pr_behind_main_is_docs_only_by_its_own_change(
+    stale_base_pr: dict[str, str], monkeypatch: pytest.MonkeyPatch
+):
+    """main gained a Python file since the PR's base.sha; the PR itself adds one setup guide
+    (not documentation) in the fixture, so add a page on top and judge that."""
+    repo = Path(stale_base_pr["repo"])
+    _git(repo, "checkout", "--quiet", "-b", "docs-pr-2", stale_base_pr["stale"])
+    pr_head = _commit_file(repo, "docs/guide.md", "guide\n")
+    _git(repo, "checkout", "--quiet", "--detach", stale_base_pr["main"])
+    _git(repo, "merge", "--quiet", "--no-ff", "-m", "merge", pr_head)
+    case = {**stale_base_pr, "merge": _git(repo, "rev-parse", "HEAD")}
+    event = {"pull_request": {"base": {"sha": stale_base_pr["stale"]}, "head": {"sha": pr_head}}}
+    assert "docs_only=true\n" in _run_main(monkeypatch, case, event)
+    # Without the PR head the range starts at the stale base and includes main's Python file.
+    (repo.parent / "output").unlink()
+    stale_event = {"pull_request": {"base": {"sha": stale_base_pr["stale"]}}}
+    assert "docs_only=false\n" in _run_main(monkeypatch, case, stale_event)

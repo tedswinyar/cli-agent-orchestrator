@@ -1,6 +1,7 @@
 """Decide which path-filtered CI jobs must run for the current event."""
 
 import fnmatch
+import hashlib
 import json
 import os
 import subprocess
@@ -134,6 +135,124 @@ EXCLUDE_EXCEPTIONS = {
     ),
 }
 
+# Docs-only pull requests. When EVERY changed path is one of these, Unit Tests leaves out the
+# test files that test/docs_only_skip.txt proves never touch these paths, and Coverage ratchet
+# is skipped: no measured code changed. test/_docs_only.py explains the proof and its guard.
+#
+# This is an include list, the opposite of EXCLUDE_FILTERS: a path nobody listed is not
+# documentation, so a forgotten entry costs CI time and never skips a test. Each entry is
+# prose that no code runs, ships or loads as data:
+DOCS_ONLY = (
+    # The guides, design notes and feature map. Read by people; the tests that check them
+    # (links, the feature map, guide rules) are in the docs-only selection.
+    "docs/*.md",
+    # One line per pull request, collected into CHANGELOG.md at release time.
+    "changelog.d/*.md",
+    # What an example is and how to run it. Only these two names: other Markdown under
+    # examples/ is mostly agent profiles, skills, prompt templates and fixtures.
+    "examples/README.md",
+    "examples/*/README.md",
+    "examples/*/AGENT-SETUP.md",
+)
+# Top-level pages, by name: a new top-level Markdown file is not documentation until it is
+# listed. REVIEW.md is left out on purpose: the pr-review workflow feeds it to the reviewer.
+DOCS_ONLY_TOP_LEVEL = frozenset(
+    {
+        "AGENTS.md",
+        "CHANGELOG.md",
+        "CLAUDE.md",
+        "CODEBASE.md",
+        "CODE_OF_CONDUCT.md",
+        "CONTRIBUTING.md",
+        "DEVELOPMENT.md",
+        "README.md",
+        "README.zh-CN.md",
+        "SECURITY.md",
+    }
+)
+# Paths a pattern above matches that are not documentation. EXCLUDE_EXCEPTIONS["python"] is
+# added to these: Markdown whose Python blocks the suite parses or runs is code.
+DOCS_ONLY_EXCEPTIONS = (
+    # Shipped in the wheel (pyproject.toml force-include) and read by `cao setup`.
+    "docs/setup/*",
+)
+# Only a plain file may be documentation: not a symlink, a submodule or an executable.
+_PLAIN_FILE_MODES = frozenset({"100644", "000000"})
+
+
+def may_be_documentation(path: str) -> bool:
+    """Whether ``path`` matches the list above, exceptions ignored.
+
+    The census and the guard (test/_docs_only.py) watch this wider set, so a test file proven
+    not to touch it stays proven when an exception is added or removed.
+    """
+    return path in DOCS_ONLY_TOP_LEVEL or any(
+        fnmatch.fnmatchcase(path, pattern) for pattern in DOCS_ONLY
+    )
+
+
+def holds_documentation(directory: str) -> bool:
+    """Whether a docs-only pull request can add or remove an entry of ``directory``.
+
+    Listing such a directory (``glob``, ``rglob``, ``iterdir``) reads the documentation as
+    surely as opening a page. The top level is not one: its pages are named above, so none
+    can be added, and pytest lists it in every run.
+    """
+    roots = {pattern.split("/", 1)[0] for pattern in DOCS_ONLY}
+    return any(directory == root or directory.startswith(root + "/") for root in roots)
+
+
+def documentation_digest() -> str:
+    """Names the watched set; test/docs_only_skip.txt is void when it was made for another."""
+    watched = json.dumps([sorted(DOCS_ONLY), sorted(DOCS_ONLY_TOP_LEVEL)])
+    return hashlib.sha256(watched.encode()).hexdigest()[:16]
+
+
+def is_documentation(path: str) -> bool:
+    """Whether a change to ``path`` alone can only affect the docs-only test selection."""
+    excluded = (*DOCS_ONLY_EXCEPTIONS, *EXCLUDE_EXCEPTIONS["python"])
+    if any(fnmatch.fnmatchcase(path, pattern) for pattern in excluded):
+        return False
+    return may_be_documentation(path)
+
+
+def docs_only(changes: list[tuple[str, str, str]]) -> bool:
+    """True when ``changes`` (old mode, new mode, path) is not empty and all documentation."""
+    return bool(changes) and all(
+        old in _PLAIN_FILE_MODES and new in _PLAIN_FILE_MODES and is_documentation(path)
+        for old, new, path in changes
+    )
+
+
+def changed_modes(base: str, head: str) -> list[tuple[str, str, str]]:
+    """(old mode, new mode, path) of every path that differs; a rename is a delete and an add."""
+    raw = subprocess.check_output(["git", "diff", "--raw", "--no-renames", "-z", base, head])
+    fields = raw.decode().split("\0")
+    if fields and fields[-1] == "":
+        fields.pop()
+    if len(fields) % 2:
+        raise ValueError("unexpected `git diff --raw -z` output")
+    changes = []
+    for meta, path in zip(fields[::2], fields[1::2]):
+        parts = meta.split()
+        if len(parts) != 5 or not parts[0].startswith(":") or not path:
+            raise ValueError("unexpected `git diff --raw -z` record")
+        changes.append((parts[0][1:], parts[1], path))
+    return changes
+
+
+def is_docs_only_change(base: str, head: str, paths: list[str]) -> bool:
+    """Whether the pull request changes documentation only. Any doubt is False (full suite)."""
+    try:
+        changes = changed_modes(base, head)
+    except (subprocess.CalledProcessError, OSError, ValueError, UnicodeDecodeError):
+        return False
+    # Both listings must name the same paths, or one of them is not what it seems.
+    if sorted(path for _old, _new, path in changes) != sorted(path for path in paths if path):
+        return False
+    return docs_only(changes)
+
+
 # How many runners share the unit suite of each Python version (#1726). 1 = no split.
 UNIT_TEST_PARTS = {"3.11": 1, "3.12": 1}
 
@@ -207,6 +326,9 @@ def matching_filters(paths: list[str]) -> dict[str, bool]:
 def main() -> None:
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
     event_name = os.environ["GITHUB_EVENT_NAME"]
+    # Only a pull request can be docs-only: main, release branches and the merge queue
+    # always run the full unit suite.
+    only_docs = False
     if event_name in ("push", "merge_group"):
         print(f"{event_name}: run every filtered job")
         results = dict.fromkeys([*FILTERS, *EXCLUDE_FILTERS], True)
@@ -226,11 +348,15 @@ def main() -> None:
             .split("\0")
         )
         results = matching_filters(changes)
+        # `python` selects the 3.11 leg, so a docs-only run is always the 3.12 leg alone.
+        only_docs = not results["python"] and is_docs_only_change(base, head, changes)
     with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
         for name, matched in results.items():
             output.write(f"{name}={str(matched).lower()}\n")
             print(f"{name}: {'run' if matched else 'skip'}")
         output.write(f"unit_matrix={json.dumps(unit_matrix(results['python']))}\n")
+        output.write(f"docs_only={str(only_docs).lower()}\n")
+        print(f"docs_only: {'docs-only test selection' if only_docs else 'full unit suite'}")
 
 
 if __name__ == "__main__":
