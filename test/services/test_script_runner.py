@@ -57,7 +57,7 @@ from cli_agent_orchestrator.clients.database import (
 )
 from cli_agent_orchestrator.models.workflow import StepState
 from cli_agent_orchestrator.models.workflow_runtime import RunState, WorkflowRunResult
-from cli_agent_orchestrator.services import script_runner, workflow_journal
+from cli_agent_orchestrator.services import script_runner, secret_gate, workflow_journal
 from cli_agent_orchestrator.services.script_runner import (
     ScriptLintError,
     ScriptRunRecord,
@@ -729,10 +729,10 @@ def test_ring_memory_and_redaction_passes_stay_bounded(monkeypatch: pytest.Monke
 
     def counting(text: str):
         passes.append(len(text))
-        assert len(passes) <= 10
+        assert len(passes) <= 12
         return redact_secrets(text)
 
-    monkeypatch.setattr(script_runner, "redact_secrets", counting, raising=False)
+    monkeypatch.setattr(secret_gate, "redact_secrets", counting)
     cap = script_runner.WORKFLOW_SCRIPT_LOG_CAP
     ring = _RingBuffer(cap)
     # One match that spans thousands of line ends, so no cut before its value is safe.

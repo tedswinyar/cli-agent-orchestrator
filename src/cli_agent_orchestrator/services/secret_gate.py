@@ -384,6 +384,79 @@ def redact_secrets(content: str) -> Tuple[str, List[str]]:
     return content, fired
 
 
+# What ``redactable_tail`` knows about the patterns above. A value never holds a line
+# end, so a match can cross one only between a keyword and its value, and three patterns
+# allow that: ``aws_secret_access_key``, ``bearer_token`` and ``secret_assignment``.
+# ``test_redactable_tail_knows_every_pattern_that_can_cross_a_line_end`` fails when a
+# pattern changes that.
+_LINE_END = re.compile(rb"[\r\n]+")
+_UTF8_CONTINUATION = bytes(range(0x80, 0xC0))
+_NOT_SEPARATOR = re.compile(r"[^\s:=]")  # what no pattern allows between keyword and value
+_SEPARATORS_AT_END = re.compile(r"[\s:=]+\Z")
+_KEYWORD_MAX_CHARS = 64  # more than the keyword part of any pattern
+_KEYWORDS = (
+    *("bearer", "api_key", "api-key", "apikey", "token"),
+    *("password", "passwd", "secret", "pwd"),
+    *("secret_access_key'", "secret_accesskey'", "secretaccess_key'", "secretaccesskey'"),
+    *("aws secret", "aws access"),
+)
+_KEYWORD_STARTS = tuple(sorted({word[:n] for word in _KEYWORDS for n in range(len(word) + 1)}))
+
+
+def redactable_tail(data: bytes, start: int = 0, *, dropped: bool) -> str:
+    """The end of ``data``, from ``start`` or later, cut so that redacting it is safe.
+
+    For a caller that keeps only the end of a longer text. A cut inside a credential
+    leaves a rest that no pattern matches, so the cut has to be chosen before
+    :func:`redact_secrets` runs. The returned text is NOT redacted.
+
+    ``start`` is the first byte the caller wants. Bytes before it are context that the
+    caller has and will not show. ``dropped`` says that text before ``data`` is missing,
+    so ``data`` itself can start inside a credential.
+
+    The cut is after a line end, so the rest of a cut line is dropped whatever its
+    length. A keyword and its value can stand on two lines (``token:`` and then the
+    value), so two more things must hold: the tail redacts to the same text alone as it
+    does after the context, and the missing text cannot have ended in the keyword of the
+    tail's first value. If not, the cut moves on: to the next line, then in growing
+    steps, so that no text causes more than about ten tries. Returns ``""`` when no cut is safe.
+    """
+    whole: Optional[str] = None
+    step = 1
+    while (line_end := _LINE_END.search(data, max(0, start - 1))) is not None:
+        tail = data[line_end.end() :].decode("utf-8", errors="replace")
+        # Without the rest of a character that the start of data cut: it may be a blank.
+        head = data[: line_end.end()].lstrip(_UTF8_CONTINUATION).decode("utf-8", errors="replace")
+        if not (dropped and _may_continue_a_match(head, tail)):
+            if whole is None:
+                whole = redact_secrets(data.decode("utf-8", errors="replace"))[0]
+            if whole.endswith(redact_secrets(tail)[0]):
+                return tail
+        start = line_end.end() + step
+        step *= 4
+    return ""
+
+
+def _may_continue_a_match(head: str, tail: str) -> bool:
+    """Whether text missing before ``head`` could make a match reach into ``tail``."""
+    head = _strip_invisible(head)
+    if _NOT_SEPARATOR.search(head, _KEYWORD_MAX_CHARS - 1):
+        return False  # head shows the whole keyword part, if there is one
+    # Try every keyword that the missing text can have started. The run of separators
+    # is shortened to one that every pattern accepts, and one value is enough.
+    tail = _strip_invisible(tail)
+    value = _NOT_SEPARATOR.search(tail)
+    if value is None:
+        return False
+    first = tail[value.start() : value.start() + 256]
+    alone = redact_secrets(first)[0]
+    seen = _SEPARATORS_AT_END.sub("", head[:_KEYWORD_MAX_CHARS]) + "=\n"
+    return any(
+        not redact_secrets(f"{missing}{seen}{first}")[0].endswith("\n" + alone)
+        for missing in _KEYWORD_STARTS
+    )
+
+
 def pattern_names() -> Tuple[str, ...]:
     """The ordered names of every credential pattern the gate knows.
 
