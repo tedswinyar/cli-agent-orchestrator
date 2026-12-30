@@ -123,8 +123,8 @@ Line numbers refer to [`src/cli_agent_orchestrator/` at `734fd94`](https://githu
   shown`, or a completed run has no `output` and its response warns that the
   `CAO_WORKFLOW_OUTPUT:` line was dropped.
   **Cause:** only the last 256 KiB of stdout and of stderr are kept, from a line start where
-  the cut exposes no part of a credential (`redactable_tail` in `services/secret_gate.py`).
-  A last line longer than that is dropped whole.
+  the cut does not split a match of a credential pattern (`redactable_tail` in
+  `services/secret_gate.py`). A last line longer than that is dropped whole.
   **Fix:** print the result line last, and keep lines short. Put a large result in a file and
   print its path.
 - **Symptom:** a step's live screen or transcript in the run view starts a line or more later

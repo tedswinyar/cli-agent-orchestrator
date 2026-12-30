@@ -385,22 +385,27 @@ def redact_secrets(content: str) -> Tuple[str, List[str]]:
 
 
 # What ``redactable_tail`` knows about the patterns above. A value never holds a line
-# end, so a match can cross one only between a keyword and its value, and three patterns
-# allow that: ``aws_secret_access_key``, ``bearer_token`` and ``secret_assignment``.
-# ``test_redactable_tail_knows_every_pattern_that_can_cross_a_line_end`` fails when a
-# pattern changes that.
+# end, so a match can cross one only before its value, and three patterns allow that:
+# ``aws_secret_access_key``, ``bearer_token`` and ``secret_assignment``. The tests in
+# ``test_redactable_tail.py`` say what to check here when a pattern is added or changed.
 _LINE_END = re.compile(rb"[\r\n]+")
 _UTF8_CONTINUATION = bytes(range(0x80, 0xC0))
 _NOT_SEPARATOR = re.compile(r"[^\s:=]")  # what no pattern allows between keyword and value
 _SEPARATORS_AT_END = re.compile(r"[\s:=]+\Z")
 _KEYWORD_MAX_CHARS = 64  # more than the keyword part of any pattern
-_KEYWORDS = (
-    *("bearer", "api_key", "api-key", "apikey", "token"),
-    *("password", "passwd", "secret", "pwd"),
-    *("secret_access_key'", "secret_accesskey'", "secretaccess_key'", "secretaccesskey'"),
-    *("aws secret", "aws access"),
+_GAP_MAX_CHARS = 32  # more than any bounded gap, and than the shortest value of a keyword
+# Every start of these is a text that a cut can remove from the front of a match. The gaps
+# are left empty, because the text after the cut can then use all of their length. The "="
+# stands for a cut after the separator, and the zeros for a cut inside a value: the rest
+# of that value can hold a keyword, which is then not one. One of each is enough. The last
+# is an AWS key ID: its marker holds the words "aws" and "access", so it is the context of
+# a secret after it.
+_MATCH_STARTS = (
+    *("bearer", "api_key", "token=" + "0" * 16),
+    *("password=", "passwd", "secret", "pwd", "secret_access_key"),
+    *("awssecret", "awsaccess", "AKIA" + "0" * 16),
 )
-_KEYWORD_STARTS = tuple(sorted({word[:n] for word in _KEYWORDS for n in range(len(word) + 1)}))
+_MISSING_TEXTS = tuple(sorted({text[:n] for text in _MATCH_STARTS for n in range(len(text) + 1)}))
 
 
 def redactable_tail(data: bytes, start: int = 0, *, dropped: bool) -> str:
@@ -414,13 +419,20 @@ def redactable_tail(data: bytes, start: int = 0, *, dropped: bool) -> str:
     caller has and will not show. ``dropped`` says that text before ``data`` is missing,
     so ``data`` itself can start inside a credential.
 
+    With ``start=0`` and ``dropped=False`` nothing is cut, and all of ``data`` is returned.
+    With ``dropped=True`` the first line of ``data`` always goes, also with ``start=0``: it
+    can be the rest of a longer line.
+
     The cut is after a line end, so the rest of a cut line is dropped whatever its
     length. A keyword and its value can stand on two lines (``token:`` and then the
     value), so two more things must hold: the tail redacts to the same text alone as it
     does after the context, and the missing text cannot have ended in the keyword of the
     tail's first value. If not, the cut moves on: to the next line, then in growing
-    steps, so that no text causes more than about ten tries. Returns ``""`` when no cut is safe.
+    steps, but never over more than half of what is left. So the number of tries stays
+    small, and a short text keeps its end. Returns ``""`` when no cut that was tried is safe.
     """
+    if start <= 0 and not dropped:
+        return data.decode("utf-8", errors="replace")
     whole: Optional[str] = None
     step = 1
     while (line_end := _LINE_END.search(data, max(0, start - 1))) is not None:
@@ -432,28 +444,38 @@ def redactable_tail(data: bytes, start: int = 0, *, dropped: bool) -> str:
                 whole = redact_secrets(data.decode("utf-8", errors="replace"))[0]
             if whole.endswith(redact_secrets(tail)[0]):
                 return tail
-        start = line_end.end() + step
+        # Never skip more than half of what is left, so that a short text keeps its end.
+        half = (len(data) - line_end.end()) // 2
+        start = line_end.end() + max(1, min(step, half))
         step *= 4
     return ""
 
 
 def _may_continue_a_match(head: str, tail: str) -> bool:
-    """Whether text missing before ``head`` could make a match reach into ``tail``."""
+    """Whether text missing before ``head`` could make a match reach into ``tail``.
+
+    Puts every text that a match can have lost in front of the real text and redacts it.
+    The real text is not changed, because a pattern can count each of its characters.
+    """
     head = _strip_invisible(head)
     if _NOT_SEPARATOR.search(head, _KEYWORD_MAX_CHARS - 1):
         return False  # head shows the whole keyword part, if there is one
-    # Try every keyword that the missing text can have started. The run of separators
-    # is shortened to one that every pattern accepts, and one value is enough.
-    tail = _strip_invisible(tail)
-    value = _NOT_SEPARATOR.search(tail)
+    text = head + _strip_invisible(tail)
+    value = _NOT_SEPARATOR.search(text, len(head))
     if value is None:
         return False
-    first = tail[value.start() : value.start() + 256]
+    before = _SEPARATORS_AT_END.sub("", head)
+    gap = text[len(before) : value.start()]
+    if len(gap) > _GAP_MAX_CHARS:
+        # Only patterns with no bound can cross this gap. They ask if it holds no ":" or
+        # "=", one, or more, and what is next to the value. Keep that, drop the rest.
+        far, near = gap[:-_GAP_MAX_CHARS], gap[-_GAP_MAX_CHARS:]
+        gap = " ".join(re.findall("[:=]", far)[:2]) + near
+    first = text[value.start() : value.start() + 256]  # one value is enough
     alone = redact_secrets(first)[0]
-    seen = _SEPARATORS_AT_END.sub("", head[:_KEYWORD_MAX_CHARS]) + "=\n"
     return any(
-        not redact_secrets(f"{missing}{seen}{first}")[0].endswith("\n" + alone)
-        for missing in _KEYWORD_STARTS
+        not redact_secrets(f"{missing}{before}{gap}{first}")[0].endswith(alone)
+        for missing in _MISSING_TEXTS
     )
 
 

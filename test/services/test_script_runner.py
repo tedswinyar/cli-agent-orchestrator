@@ -729,7 +729,8 @@ def test_ring_memory_and_redaction_passes_stay_bounded(monkeypatch: pytest.Monke
 
     def counting(text: str):
         passes.append(len(text))
-        assert len(passes) <= 12
+        # The later passes are over less and less text, so the sum is what bounds the time.
+        assert len(passes) <= 40 and sum(passes) <= 12 * (cap + 8_192)
         return redact_secrets(text)
 
     monkeypatch.setattr(secret_gate, "redact_secrets", counting)
